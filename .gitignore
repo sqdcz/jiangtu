@@ -1,0 +1,39 @@
+# ===== 依赖 =====
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# ===== 构建产物 =====
+dist/
+build/
+*.spec
+release/
+
+# ===== 密钥与本地配置（绝对不要提交）=====
+server/.env
+.env
+.env.local
+*.key
+
+# ===== 用户数据（课件库、学情、自定义提示词）=====
+server/data/
+
+# ===== 视频素材（放 Release，不入库）=====
+宣传片/*.mp4
+*.webm
+rec/
+
+# ===== 编辑器 / 系统 =====
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# ===== 日志与临时 =====
+*.log
+*.tmp
+.DS_Store?
+*.tsbuildinfo
