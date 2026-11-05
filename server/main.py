@@ -559,7 +559,16 @@ async def api_reset_prompt(name: str):
 
 # ------------------------------------------------------------ 静态资源
 
-DIST = Path(__file__).parent.parent / "dist"
+def _base_dir() -> Path:
+    """打包后资源在 _MEIPASS，开发时在项目根。"""
+    import sys as _sys
+
+    if getattr(_sys, "frozen", False):
+        return Path(getattr(_sys, "_MEIPASS", Path(_sys.executable).parent))
+    return Path(__file__).parent.parent
+
+
+DIST = _base_dir() / "dist"
 
 
 @app.get("/{full_path:path}")

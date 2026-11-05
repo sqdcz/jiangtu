@@ -7,13 +7,15 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-DATA_DIR = Path(__file__).parent / "data"
+_home = os.environ.get("JIANGTU_HOME")
+DATA_DIR = Path(_home) / "data" if _home else Path(__file__).parent / "data"
 LESSON_DIR = DATA_DIR / "lessons"
 PROMPT_FILES = {
     "teacher": DATA_DIR / "prompt_teacher.txt",

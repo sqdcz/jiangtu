@@ -12,7 +12,15 @@ except Exception:
 
 # ---- 流式 ASR 模型（sherpa-onnx transducer 格式）----
 DEFAULT_ASR_DIR = r"D:\admin\文档\.workbuddy\2026-10-30-18-44-53\MosMos-xasr-model\480ms"
-ASR_DIR = Path(os.environ.get("JIANGTU_ASR_DIR", DEFAULT_ASR_DIR))
+_home = os.environ.get("JIANGTU_HOME")
+_local = Path(_home) / "models" / "480ms" if _home else None
+
+if os.environ.get("JIANGTU_ASR_DIR"):
+    ASR_DIR = Path(os.environ["JIANGTU_ASR_DIR"])
+elif _local and _local.exists():
+    ASR_DIR = _local
+else:
+    ASR_DIR = Path(DEFAULT_ASR_DIR)
 
 ASR_TOKENS = ASR_DIR / "tokens.txt"
 ASR_ENCODER = ASR_DIR / "encoder-480ms.onnx"
