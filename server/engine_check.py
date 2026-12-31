@@ -33,20 +33,10 @@ W, H = 1280, 720
 
 def _check_expr(expr: str) -> str | None:
     try:
-        import sympy as sp
-        from sympy.parsing.sympy_parser import (
-            implicit_multiplication_application,
-            parse_expr,
-            standard_transformations,
-        )
+        from .math_expr import curve
 
-        tr = standard_transformations + (implicit_multiplication_application,)
-        e = parse_expr(
-            expr.replace("^", "**"),
-            local_dict={"x": sp.Symbol("x"), "t": sp.Symbol("t")},
-            transformations=tr,
-        )
-        float(e.subs(sp.Symbol("x"), 1.0))
+        # Do not require f(1) to exist. A reciprocal curve can have a pole at 1.
+        curve(expr)
         return None
     except Exception as ex:  # noqa: BLE001
         return f"表达式 `{expr}` 算不出来（{ex}）"
@@ -75,7 +65,7 @@ def validate_script(lesson: dict[str, Any]) -> list[str]:
             continue
 
         cid = card.get("id")
-        if not cid:
+        if not isinstance(cid, str) or not cid:
             problems.append(f"{tag} 缺 id")
         elif cid in seen_card_ids:
             problems.append(f"{tag} 的 id `{cid}` 重复")
@@ -109,7 +99,7 @@ def validate_script(lesson: dict[str, Any]) -> list[str]:
                 problems.append(f"{tag} 里有非对象元素")
                 continue
             iid = it.get("id")
-            if not iid:
+            if not isinstance(iid, str) or not iid:
                 problems.append(f"{tag} 有元素缺 id")
                 continue
             if iid in ids:
@@ -117,11 +107,17 @@ def validate_script(lesson: dict[str, Any]) -> list[str]:
             ids.add(iid)
 
             t = it.get("type")
-            if t not in VALID_TYPES:
+            if not isinstance(t, str) or t not in VALID_TYPES:
                 problems.append(f"{tag} 元素 `{iid}` 的 type `{t}` 不认识")
                 continue
             if t == "axes":
                 axes_ids.add(iid)
+                for key in ("xRange", "yRange"):
+                    bounds = it.get(key)
+                    if (not isinstance(bounds, list) or len(bounds) != 2 or
+                            not all(type(v) in (float, int) and abs(v) <= 1e7 for v in bounds) or
+                            bounds[1] - bounds[0] < 1e-7):
+                        problems.append(f"{tag} 坐标轴 {key} 的范围无效")
 
             at = it.get("at", 0)
             if not isinstance(at, (int, float)) or at < 0:
@@ -148,7 +144,7 @@ def validate_script(lesson: dict[str, Any]) -> list[str]:
             iid = it.get("id")
             if t in ("fn", "point"):
                 ax = it.get("axes")
-                if ax not in axes_ids:
+                if not isinstance(ax, str) or ax not in axes_ids:
                     problems.append(f"{tag} 元素 `{iid}` 挂的坐标系 `{ax}` 不存在")
                 if t == "fn":
                     err = _check_expr(str(it.get("expr", "")))
@@ -176,7 +172,7 @@ def validate_script(lesson: dict[str, Any]) -> list[str]:
                 problems.append(f"{tag} 有非法 focus 项")
                 continue
             tgt = f.get("target")
-            if tgt not in ids:
+            if not isinstance(tgt, str) or tgt not in ids:
                 problems.append(f"{tag} 教棍指向了不存在的元素 `{tgt}`")
             fa = f.get("at", 0)
             if isinstance(fa, (int, float)) and fa > dur + 0.5:

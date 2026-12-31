@@ -46,114 +46,102 @@ export class MicAsr {
   private handlers: AsrHandlers = {}
   private finalText = ''
 
+  private finish?: () => void
+  private closed = false
+
   async start(h: AsrHandlers) {
     this.handlers = h
-    this.finalText = ''
     h.onStatus?.('connecting')
-
     const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-    this.ws = new WebSocket(`${proto}://${location.host}/ws/asr`)
-    this.ws.binaryType = 'arraybuffer'
-
-    await new Promise<void>((resolve, reject) => {
-      const ws = this.ws!
-      ws.onopen = () => resolve()
-      ws.onerror = () => reject(new Error('ASR 服务连接失败'))
-      ws.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(ev.data)
-          if (msg.type === 'partial') h.onPartial?.(msg.text)
+    const ws = new WebSocket(`${proto}://${location.host}/ws/asr`)
+    this.ws = ws
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('语音模型加载超时')), 65000)
+        let ready = false
+        const fail = (msg: string) => {
+          clearTimeout(timer)
+          if (!ready) reject(new Error(msg))
+          else if (!this.closed && !this.finish) h.onError?.(msg)
+          this.close()
+        }
+        ws.onerror = () => fail('语音服务连接失败')
+        ws.onclose = () => fail('语音服务连接已断开')
+        ws.onmessage = (ev) => {
+          let msg
+          try { msg = JSON.parse(ev.data) } catch { return }
+          if (msg.type === 'status' && msg.text === 'ready') {
+            ready = true
+            clearTimeout(timer)
+            resolve()
+          } else if (msg.type === 'partial') h.onPartial?.(msg.text)
           else if (msg.type === 'final') {
-            this.finalText = msg.text
-            h.onFinal?.(msg.text)
-          } else if (msg.type === 'error') h.onError?.(msg.error)
-        } catch {
-          /* ignore */
+            this.finalText = msg.text ?? ''
+            h.onFinal?.(this.finalText)
+            this.finish?.()
+          } else if (msg.type === 'error') fail(msg.error)
+        }
+      })
+      if (this.closed) return
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      })
+      if (this.closed) {
+        stream.getTracks().forEach(track => track.stop())
+        return
+      }
+      this.stream = stream
+      const ctx = new AudioContext()
+      this.ctx = ctx
+      await ctx.audioWorklet.addModule('/pcm-worklet.js')
+      if (this.closed) return
+      this.source = ctx.createMediaStreamSource(stream)
+      this.node = new AudioWorkletNode(ctx, 'pcm-capture')
+      this.node.port.onmessage = (ev) => {
+        if (ws.readyState === WebSocket.OPEN && !this.closed && !this.finish) {
+          ws.send(toInt16(resample(ev.data, ctx.sampleRate)).buffer)
         }
       }
-    })
-
-    try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      })
-    } catch (e: any) {
-      h.onError?.('麦克风打不开：' + (e?.message ?? e))
+      this.source.connect(this.node)
+      h.onStatus?.('listening')
+    } catch (e) {
       this.close()
       throw e
     }
-
-    this.ctx = new AudioContext()
-    await this.ctx.audioWorklet.addModule('/pcm-worklet.js')
-    this.source = this.ctx.createMediaStreamSource(this.stream)
-    this.node = new AudioWorkletNode(this.ctx, 'pcm-capture')
-
-    this.node.port.onmessage = (ev) => {
-      const chunk = ev.data as Float32Array
-      const rs = resample(chunk, this.ctx!.sampleRate)
-      const pcm = toInt16(rs)
-      if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(pcm.buffer)
-    }
-
-    this.source.connect(this.node)
-    // 不连 destination，避免自己听到自己
-    h.onStatus?.('listening')
   }
 
-  /** 停止录音并等待最终结果 */
   async stop(): Promise<string> {
     this.handlers.onStatus?.('stopped')
+    this.releaseMic()
+    const ws = this.ws
     try {
-      this.node?.disconnect()
-      this.source?.disconnect()
-      this.stream?.getTracks().forEach((t) => t.stop())
-    } catch {
-      /* ignore */
+      if (ws?.readyState === WebSocket.OPEN) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 4000)
+          this.finish = () => { clearTimeout(timer); resolve() }
+          ws.send(JSON.stringify({ type: 'end' }))
+        })
+      }
+      return this.finalText
+    } finally {
+      this.close()
     }
-
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'end' }))
-      // 等后端返回 final
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => resolve(), 4000)
-        const oldOnMsg = this.ws!.onmessage
-        this.ws!.onmessage = (ev) => {
-          oldOnMsg?.call(this.ws!, ev)
-          try {
-            const m = JSON.parse(ev.data)
-            if (m.type === 'final') {
-              clearTimeout(timer)
-              resolve()
-            }
-          } catch {
-            /* ignore */
-          }
-        }
-      })
-    }
-
-    this.close()
-    return this.finalText
   }
 
-  private close() {
-    try {
-      this.ws?.close()
-    } catch {
-      /* ignore */
-    }
-    this.ws = null
-    try {
-      this.ctx?.close()
-    } catch {
-      /* ignore */
-    }
-    this.ctx = null
+  private releaseMic() {
+    this.node?.disconnect()
+    this.source?.disconnect()
+    this.stream?.getTracks().forEach(track => track.stop())
     this.stream = null
+    void this.ctx?.close().catch(() => {})
+    this.ctx = null
+  }
+
+  close() {
+    this.closed = true
+    this.finish?.()
+    this.releaseMic()
+    this.ws?.close()
+    this.ws = null
   }
 }

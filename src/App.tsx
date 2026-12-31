@@ -4,6 +4,7 @@ import InkLayer, { type InkHandle, type InkTool } from './InkLayer'
 import { makeMapper } from './engine/layout'
 import { normalizeLesson } from './engine/normalize'
 import type { Lesson } from './types'
+import { assertPlayable, readEvents } from './engine/stream'
 import { DEMO_LESSONS } from './lessons'
 import { MicAsr } from './audio/asr'
 import { loadVoices, pauseAll, prefetch, resumeAll, say, stopAll, ttsAvailable } from './audio/tts'
@@ -79,8 +80,7 @@ export default function App() {
     }
   })
   const [heard, setHeard] = useState('')
-  const [qa, setQa] = useState<Array<{ q: string; a: string }>>([])
-  const [voicesReady, setVoicesReady] = useState(false)
+  const [qa, setQa] = useState<Array<{ q: string; a: string; failed?: boolean }>>([])
 
   const [tab, setTab] = useState<'ask' | 'quiz'>('ask')
   const [quiz, setQuiz] = useState<QuizItem | null>(null)
@@ -121,23 +121,54 @@ export default function App() {
   const fileRef = useRef<HTMLInputElement>(null)
   const [genErr, setGenErr] = useState('')
 
+  const [mode, setMode] = useState<'live' | 'full'>('live')
+  const [useSearch, setUseSearch] = useState(false)
+  const [notice, setNotice] = useState('')
+  const [question, setQuestion] = useState('')
+  const [asking, setAsking] = useState(false)
+  const [quizError, setQuizError] = useState('')
+  const [micHint, setMicHint] = useState('')
+  const [micError, setMicError] = useState('')
+  const [clearKey, setClearKey] = useState(false)
+  const [partial, setPartial] = useState(false)
+  const [waiting, setWaiting] = useState(false)
+  const streamRef = useRef<AbortController | null>(null)
+  const questionRef = useRef<AbortController | null>(null)
+  const qaBox = useRef<HTMLDivElement>(null)
+  const quizSource = useRef('')
+  const quizCard = useRef(0)
+  const speakPending = useRef(false)
+  const voiceDeadline = useRef(0)
   const asrRef = useRef<MicAsr | null>(null)
   /** 提问前是否在播放，答完要接着讲 */
   const wasPlayingRef = useRef(false)
-  /** 按得太快：还在连麦就松手了，连上后立刻收 */
-  const pendingStopRef = useRef(false)
+  const stopping = useRef(false)
   const ttsOnRef = useRef(ttsOn)
   ttsOnRef.current = ttsOn
   const lessonRef = useRef(lesson)
-  lessonRef.current = lesson
 
   const totalDur = lessonRef.current.cards.reduce((s, c) => s + c.duration, 0)
   const globalT =
     lessonRef.current.cards.slice(0, play.current.idx).reduce((s, c) => s + c.duration, 0) + play.current.t
 
   useEffect(() => {
-    loadVoices().then(() => setVoicesReady(true))
+    void loadVoices()
+    void fetch('/api/health').then(r => r.json()).then(d => {
+      if (d.asr && !d.asr.ready) setMicHint(d.asr.available
+        ? '未安装语音模型，可直接打字'
+        : '轻量版支持文字提问，语音输入需完整版')
+    }).catch(() => {})
+    return () => {
+      streamRef.current?.abort()
+      questionRef.current?.abort()
+      asrRef.current?.close()
+      stopAll()
+    }
   }, [])
+
+  useEffect(() => {
+    if (qaBox.current) qaBox.current.scrollTop = qaBox.current.scrollHeight
+  }, [qa, tab])
 
   /* ---------- 播放引擎 ---------- */
   useEffect(() => {
@@ -149,27 +180,28 @@ export default function App() {
       const dt = Math.min((now - last) / 1000, 0.06)
       last = now
       const p = play.current
-      const card = lessonRef.current.cards[p.idx]
-
       if (p.playing) {
-        p.t += dt
-        const cur = lessonRef.current.cards[p.idx]
-        if (p.t >= cur.duration) {
-          if (p.idx < lessonRef.current.cards.length - 1) {
-            p.idx += 1
+        const cards = lessonRef.current.cards
+        const cur = cards[p.idx]
+        const atEnd = p.t >= cur.duration
+        p.t = Math.min(cur.duration, p.t + dt)
+        if (p.t >= cur.duration && (!speakPending.current || now >= voiceDeadline.current)) {
+          if (p.idx + 1 < cards.length) {
+            p.idx++
             p.t = 0
             enterCard(p.idx)
+            bump()
+          } else if (streamRef.current) {
+            setWaiting(true)
           } else {
-            p.t = cur.duration
             p.playing = false
+            setWaiting(false)
             bump()
           }
         }
+        if (!atEnd && ++frame % 8 === 0) bump()
       }
-
       stageRef.current?.render(lessonRef.current.cards[p.idx], p.t)
-
-      if (++frame % 8 === 0) bump()
       raf = requestAnimationFrame(loop)
     }
 
@@ -178,45 +210,94 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  function switchLesson(l: Lesson) {
-    play.current = { idx: 0, t: 0, playing: false }
+  function replaceLesson(l: Lesson, autoplay: boolean) {
+    if (!l.cards.length) throw new Error('课件没有可播放的内容')
+    l.cards.forEach(assertPlayable)
+    questionRef.current?.abort()
+    questionRef.current = null
+    asrRef.current?.close()
+    asrRef.current = null
+    wasPlayingRef.current = false
+    stopping.current = false
+    speakPending.current = false
     stopAll()
+    setAsking(false)
+    setQuestion('')
+    setMic('idle')
+    setMicError('')
+    setHeard('')
+    setWaiting(false)
+    setPartial(false)
+    setNotice('')
+    setDrawMode(false)
+    inkRef.current?.clear()
+    play.current = { idx: 0, t: 0, playing: autoplay }
+    lessonRef.current = l
     setLesson(l)
-    setStarted(false)
+    setStarted(autoplay)
     setPickerOpen(false)
     setSubtitle('')
     setQa([])
     setQuiz(null)
+    setQuizInput('')
     setQuizResult(null)
+    setQuizLoading(false)
+    setQuizError('')
     setQuizCount(0)
-    window.setTimeout(() => stageRef.current?.render(l.cards[0], 0), 60)
+    quizCard.current = 0
+    setShowLastThink(false)
+    setLastThink('')
+    if (autoplay) enterCard(0)
+  }
+
+  function switchLesson(l: Lesson) {
+    if (exporting) return
+    cancelGeneration()
+    replaceLesson(l, false)
   }
 
   function startFromCover() {
     setStarted(true)
     play.current.playing = true
     enterCard(play.current.idx)
-    stageRef.current?.render(lessonRef.current.cards[play.current.idx], play.current.t)
     bump()
   }
 
+  function narrate(text: string) {
+    speakPending.current = true
+    voiceDeadline.current = performance.now() + Math.max(15000, text.length * 450 + 6000)
+    void say(text, {
+      local: lessonRef.current.local,
+      onEnd: () => { speakPending.current = false },
+    })
+  }
+
   function enterCard(idx: number) {
+    setWaiting(false)
     const card = lessonRef.current.cards[idx]
     setSubtitle(card.narration)
-    if (ttsOnRef.current) {
-      say(card.narration)
+    speakPending.current = false
+    stopAll()
+    if (ttsOnRef.current && play.current.playing) {
+      narrate(card.narration)
       const next = lessonRef.current.cards[idx + 1]
-      if (next) prefetch(next.narration)
+      if (next && !lessonRef.current.local) prefetch(next.narration)
     }
   }
 
-  /* ---------- 控制 ---------- */
   function togglePlay() {
+    if (exporting) return
     setStarted(true)
+    wasPlayingRef.current = false
     const p = play.current
+    const cards = lessonRef.current.cards
+    if (!p.playing && !streamRef.current && p.idx === cards.length - 1 && p.t >= cards[p.idx].duration) {
+      p.idx = 0
+      p.t = 0
+    }
     p.playing = !p.playing
     if (p.playing) {
-      if (ttsOnRef.current && p.t < 0.15) enterCard(p.idx)
+      if (p.t < 0.15 || (!speakPending.current && p.t < cards[p.idx].duration)) enterCard(p.idx)
       else resumeAll()
     } else {
       pauseAll()
@@ -225,6 +306,9 @@ export default function App() {
   }
 
   function seekGlobal(gt: number) {
+    if (exporting) return
+    wasPlayingRef.current = false
+    setWaiting(false)
     setStarted(true)
     let acc = 0
     for (let i = 0; i < lessonRef.current.cards.length; i++) {
@@ -243,6 +327,8 @@ export default function App() {
   }
 
   function gotoCard(delta: number) {
+    if (exporting) return
+    wasPlayingRef.current = false
     setStarted(true)
     const next = Math.max(0, Math.min(lessonRef.current.cards.length - 1, play.current.idx + delta))
     if (next === play.current.idx) return
@@ -256,13 +342,30 @@ export default function App() {
   function toggleTts() {
     const v = !ttsOn
     setTtsOn(v)
-    if (!v) stopAll()
-    else if (play.current.playing) say(lessonRef.current.cards[play.current.idx].narration)
+    if (!v) {
+      speakPending.current = false
+      stopAll()
+      if (wasPlayingRef.current && !asking && mic === 'idle') resumeLesson()
+    } else if (play.current.playing) narrate(lessonRef.current.cards[play.current.idx].narration)
   }
 
   /* ---------- 生成新课件 ---------- */
+  function cancelGeneration() {
+    const active = streamRef.current
+    if (!active) return
+    active.abort()
+    streamRef.current = null
+    setGenning(false)
+    setWaiting(false)
+    if (!showNew) setNotice('已停止生成。已有段落仍可播放，未自动保存。')
+  }
+
   async function generate() {
-    if (!draft.trim() || genning) return
+    const topic = draft.trim()
+    if (!topic || streamRef.current || imgBusy) return
+    const controller = new AbortController()
+    streamRef.current = controller
+    const id = 'gen-' + Date.now()
     setGenning(true)
     setGenErr('')
     setGenProg({ cards: 0, chars: 0, hint: '正在连接' })
@@ -270,190 +373,215 @@ export default function App() {
     setGenThink('')
     setGenThinkLen(0)
     setThinkOpen(false)
-    stopAll()
-
-    let lesson: any = null
-    let failMsg = ''
-
+    play.current.playing = false
+    wasPlayingRef.current = false
+    pauseAll()
+    let staged: Lesson | null = null
+    let finished = false
     try {
       const res = await fetch('/api/lesson/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ input: draft.trim(), subject: 'math' }),
+        body: JSON.stringify({ input: topic, subject: 'math', mode, search: useSearch }),
+        signal: controller.signal,
       })
-      if (!res.body) throw new Error('浏览器不支持流式读取')
-
-      const reader = res.body.getReader()
-      const dec = new TextDecoder()
-      let buf = ''
-
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buf += dec.decode(value, { stream: true })
-        const lines = buf.split('\n')
-        buf = lines.pop() ?? ''
-        for (const line of lines) {
-          if (!line.trim()) continue
-          let evt: any
-          try {
-            evt = JSON.parse(line)
-          } catch {
-            continue
+      for await (const evt of readEvents(res)) {
+        if (controller.signal.aborted) return
+        if (evt.type === 'progress') {
+          setGenProg({ cards: evt.cards ?? 0, chars: evt.chars ?? 0, hint: evt.hint ?? '' })
+        } else if (evt.type === 'think') {
+          thinkRef.current = evt.text ?? ''
+          setGenThink(evt.text ?? '')
+          setGenThinkLen(evt.len ?? evt.text?.length ?? 0)
+        } else if (evt.type === 'card') {
+          assertPlayable(evt.card)
+          if (!staged) {
+            if (evt.index !== 0) throw new Error('缺少第一段板书')
+            staged = { id, title: evt.title, subject: 'math', cards: [evt.card], local: evt.local }
+            replaceLesson(staged, true)
+            setPartial(true)
+            setShowNew(false)
+          } else {
+            if (evt.index !== staged.cards.length) throw new Error('课件段落顺序不正确')
+            staged = { ...lessonRef.current, cards: [...lessonRef.current.cards, evt.card] }
+            lessonRef.current = staged
+            setLesson(staged)
+            setWaiting(false)
+            if (ttsOnRef.current && !staged.local && evt.index === play.current.idx + 1) {
+              prefetch(evt.card.narration)
+            }
           }
-          if (evt.type === 'progress') {
-            setGenProg({ cards: evt.cards ?? 0, chars: evt.chars ?? 0, hint: evt.hint ?? '' })
-          } else if (evt.type === 'think') {
-            thinkRef.current = evt.text ?? ''
-            setGenThink(evt.text ?? '')
-            setGenThinkLen(evt.len ?? (evt.text ?? '').length)
-          } else if (evt.type === 'done') {
-            lesson = evt.lesson
-          } else if (evt.type === 'error') {
-            failMsg = evt.message ?? '生成失败'
-          }
+        } else if (evt.type === 'done') {
+          if (!evt.lesson?.cards?.length) throw new Error('未生成有效课件')
+          if (staged && staged.cards.length !== evt.lesson.cards.length) throw new Error('段落不完整')
+          const complete = staged ?? normalizeLesson({ ...evt.lesson, id })
+          if (!staged) replaceLesson(complete, true)
+          finished = true
+          setPartial(false)
+          setShowNew(false)
+          setLastThink(thinkRef.current)
+          setDraft('')
+          setImgPreview('')
+          if (genSave) void saveGenerated(complete, topic)
+          break
         }
       }
-    } catch (e: any) {
-      failMsg = '连不上后端：' + (e?.message ?? e)
+      if (!finished && !controller.signal.aborted) throw new Error('连接中断，课件还没生成完')
+    } catch (error) {
+      if (controller.signal.aborted) return
+      const message = error instanceof Error ? error.message : '生成失败'
+      if (staged) setNotice(message + '。已有段落可播放，未自动保存。')
+      else setGenErr(message)
+    } finally {
+      if (streamRef.current === controller) {
+        streamRef.current = null
+        setGenning(false)
+        setWaiting(false)
+      }
     }
+  }
 
-    if (!lesson) {
-      setGenErr(failMsg || '生成失败，再试一次')
-      setGenning(false)
-      return
-    }
-
-    const l: Lesson = normalizeLesson({
-      id: 'gen-' + Date.now(),
-      title: lesson.title ?? '新课件',
-      subject: lesson.subject ?? 'math',
-      grade: lesson.grade,
-      cards: lesson.cards,
-    })
-    if (genSave) {
-      void fetch('/api/lessons', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ lesson: l, source: draft.trim() }),
+  async function saveGenerated(value: Lesson, topic: string) {
+    try {
+      const result = await fetch('/api/lessons', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lesson: value, source: topic }),
       })
-        .then(() => refreshLessons())
-        .catch(() => {})
+      if (!result.ok || !(await result.json()).ok) throw new Error()
+      await refreshLessons()
+    } catch {
+      if (lessonRef.current.id === value.id) setNotice('课件保存失败，请先导出长图。')
     }
-
-    setLastThink(thinkRef.current)
-    play.current = { idx: 0, t: 0, playing: true }
-    setLesson(l)
-    setStarted(true)
-    setSubtitle(l.cards[0]?.narration ?? '')
-    setQa([])
-    setShowNew(false)
-    setDraft('')
-    setGenning(false)
-    window.setTimeout(() => {
-      stageRef.current?.render(l.cards[0], 0)
-      if (ttsOnRef.current) say(l.cards[0].narration)
-    }, 60)
   }
 
   /* ---------- 长按说话 ---------- */
+  function interruptLesson() {
+    if (play.current.playing) wasPlayingRef.current = true
+    play.current.playing = false
+    pauseAll()
+    bump()
+  }
+
+  function resumeLesson(restartAudio = false) {
+    if (!wasPlayingRef.current) return
+    wasPlayingRef.current = false
+    play.current.playing = true
+    if (restartAudio) speakPending.current = false
+    else resumeAll()
+    bump()
+  }
+
   async function startTalk() {
-    if (mic !== 'idle') return
-    stopAll()
-    wasPlayingRef.current = play.current.playing
-    if (play.current.playing) {
-      play.current.playing = false
-      bump()
-    }
+    if (asrRef.current || questionRef.current || micHint || exporting || (tab === 'quiz' && (!quiz || quizResult))) return
+    interruptLesson()
+    setMicError('')
     setHeard('')
     setMic('connecting')
     const asr = new MicAsr()
     asrRef.current = asr
+    const fail = (message: string) => {
+      if (asrRef.current !== asr) return
+      asrRef.current = null
+      asr.close()
+      setMicError(message)
+      setMic('idle')
+      resumeLesson()
+    }
     try {
       await asr.start({
-        onPartial: (t) => setHeard(t),
-        onFinal: (t) => setHeard(t),
-        onStatus: (s) => {
-          if (s === 'listening') setMic('listening')
-        },
-        onError: (m) => {
-          setHeard(m)
-          setMic('idle')
-        },
+        onPartial: setHeard, onFinal: setHeard,
+        onStatus: (s) => { if (s === 'listening' && asrRef.current === asr) setMic('listening') },
+        onError: fail,
       })
-      setMic('listening')
-      if (pendingStopRef.current) {
-        pendingStopRef.current = false
-        void endTalk()
-      }
-    } catch {
-      setMic('idle')
+    } catch (error) {
+      fail(error instanceof Error ? error.message : '麦克风暂不可用')
     }
   }
 
   async function endTalk() {
     const asr = asrRef.current
-    if (!asr) return
-    // 麦克风还在连接中就松手了，等连上再收
-    if (mic === 'connecting') {
-      pendingStopRef.current = true
+    if (!asr || stopping.current) return
+    if (mic !== 'listening') {
+      asrRef.current = null
+      asr.close()
+      setMic('idle')
+      resumeLesson()
       return
     }
-    if (mic === 'idle') return
+    stopping.current = true
     setMic('thinking')
-    const text = await asr.stop()
+    let text = ''
+    try { text = (await asr.stop()).trim() } catch { setMicError('语音识别失败，请重试') }
+    if (asrRef.current !== asr) return
     asrRef.current = null
+    stopping.current = false
     setMic('idle')
-    if (!text.trim()) return
+    if (!text) {
+      setMicError('没有听清，请重试或打字输入')
+      resumeLesson()
+      return
+    }
     setHeard(text)
     if (tab === 'quiz') {
-      setQuizInput((prev) => (prev ? prev + ' ' : '') + text)
+      setQuizInput(prev => (prev ? prev + ' ' : '') + text)
+      resumeLesson()
     } else {
-      askQuestion(text)
+      void askQuestion(text)
     }
   }
 
-  async function askQuestion(q: string) {
-    // 画过东西就顺便截一张，让老师看见你圈的是哪儿
+  async function askQuestion(input: string) {
+    const q = input.trim()
+    if (!q || questionRef.current || asrRef.current || exporting) return
+    interruptLesson()
+    const controller = new AbortController()
+    questionRef.current = controller
+    const current = lessonRef.current
+    const card = current.cards[play.current.idx]
     const hasDrawing = !(inkRef.current?.isEmpty() ?? true)
-    const image = hasDrawing ? await snapStage() : null
-    setQa((prev) => [
-      ...prev,
-      { q, a: hasDrawing ? '（看了你画的内容…）' : '…' },
-    ])
+    const board = card.items.map(item => {
+      if (item.type === 'text') return item.text
+      if (item.type === 'formula') return item.tex
+      if (item.type === 'fn') return 'y=' + item.expr
+      if (item.type === 'steps') return item.lines.join('，')
+      return ''
+    }).filter(Boolean).join(' · ').slice(0, 500)
+    setAsking(true)
+    setQuestion('')
+    setQa(prev => [...prev, { q, a: '正在解答…' }])
+    let reading = false
     try {
+      const image = hasDrawing ? await snapStage() : null
+      if (hasDrawing && !image) throw new Error('无法截取板书，请重新标注或清空笔迹。')
       const res = await fetch('/api/ask', {
-        method: 'POST',
+        method: 'POST', signal: controller.signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          question: q,
-          lessonId: lessonRef.current.id,
-          cardId: lessonRef.current.cards[play.current.idx].id,
-          cardText: lessonRef.current.cards[play.current.idx].narration,
-          subject: lessonRef.current.subject,
-          image: image ?? undefined,
+          question: q, lessonId: current.id, cardId: card.id,
+          cardText: [current.title, card.narration, board].join(' / '), subject: current.subject,
+          image: image ?? undefined, history: qa.filter(row => !row.failed).slice(-3),
         }),
       })
       const data = await res.json()
-      const answer: string = data.answer ?? data.error ?? '没听清，能再说一遍吗？'
-      setQa((prev) => {
-        const copy = [...prev]
-        copy[copy.length - 1] = { q, a: answer }
-        return copy
-      })
-      if (ttsOnRef.current) say(answer)
-    } catch (e: any) {
-      setQa((prev) => {
-        const copy = [...prev]
-        copy[copy.length - 1] = { q, a: '后端没连上：' + (e?.message ?? e) }
-        return copy
-      })
+      if (controller.signal.aborted) return
+      if (!res.ok || data.error || !data.answer) throw new Error(data.answer || data.error || '暂时无法回答')
+      const answer = String(data.answer)
+      setQa(prev => [...prev.slice(0, -1), { q, a: answer }])
+      if (ttsOnRef.current && !play.current.playing) {
+        speakPending.current = false
+        reading = true
+        void say(answer, { local: current.local, onEnd: () => resumeLesson(true) })
+      }
+    } catch (e) {
+      if (controller.signal.aborted) return
+      const a = e instanceof Error ? e.message : '提问失败，请重试'
+      setQa(prev => [...prev.slice(0, -1), { q, a, failed: true }])
+      setQuestion(prev => prev || q)
     } finally {
-      // 问完了接着讲，不打断学习节奏
-      if (wasPlayingRef.current) {
-        wasPlayingRef.current = false
-        play.current.playing = true
-        bump()
+      if (questionRef.current === controller) {
+        questionRef.current = null
+        setAsking(false)
+        if (!reading) resumeLesson()
       }
     }
   }
@@ -486,14 +614,7 @@ export default function App() {
       switchTo: (i: number) => switchLesson(DEMO_LESSONS[i]),
       ink: () => inkRef.current,
       setDraw: (v: boolean) => setDrawMode(v),
-      setLesson: (l: Lesson) => {
-        play.current = { idx: 0, t: 0, playing: false }
-        setLesson(l)
-        setTimeout(() => {
-          stageRef.current?.render(l.cards[0], 0)
-          bump()
-        }, 50)
-      },
+      setLesson: switchLesson,
       axesInfo: () => {
         const card = lessonRef.current.cards[play.current.idx]
         const ax = card.items.find((i) => i.type === 'axes') as any
@@ -571,6 +692,7 @@ export default function App() {
     setShowCfg(true)
     setCfgMsg('')
     setKeyInput('')
+    setClearKey(false)
     try {
       const r = await fetch('/api/config')
       const d = await r.json()
@@ -583,6 +705,10 @@ export default function App() {
   }
 
   async function testCfg() {
+    if (clearKey || keyInput.trim() || cfg?.base_url !== baseUrlInput.trim() || cfg?.model !== modelInput.trim()) {
+      setCfgMsg('请先保存更改，再测试连接。')
+      return
+    }
     setCfgSaving(true)
     setCfgMsg('正在连接…')
     try {
@@ -597,6 +723,10 @@ export default function App() {
   }
 
   async function saveCfg() {
+    if (!baseUrlInput.trim() || !modelInput.trim()) {
+      setCfgMsg('请填写接口地址和模型名')
+      return
+    }
     setCfgSaving(true)
     setCfgMsg('')
     try {
@@ -605,6 +735,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           api_key: keyInput.trim() || undefined,
+          clear_key: clearKey,
           base_url: baseUrlInput.trim() || undefined,
           model: modelInput.trim() || undefined,
         }),
@@ -612,8 +743,11 @@ export default function App() {
       const d = await r.json()
       if (d.ok) {
         setCfg(d)
+        setBaseUrlInput(d.base_url)
+        setModelInput(d.model)
         setKeyInput('')
-        setCfgMsg(d.llm_ready ? '保存好了，现在就能用' : '保存了，但密钥看起来是空的')
+        setClearKey(false)
+        setCfgMsg(d.llm_ready ? '已保存，可以测试连接' : '已保存，请为当前接口配置密钥')
       } else {
         setCfgMsg(d.error ?? '保存失败')
       }
@@ -631,6 +765,12 @@ export default function App() {
   }
 
   async function newQuiz(level: number) {
+    if (quizLoading) return
+    const original = lessonRef.current.cards[0]
+    quizSource.current = quizTopic()
+    quizCard.current = play.current.idx
+    setQuiz(null)
+    setQuizError('')
     setQuizLoading(true)
     setQuizResult(null)
     setQuizInput('')
@@ -639,28 +779,30 @@ export default function App() {
       const res = await fetch('/api/quiz', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ topic: quizTopic(), level, source: '' }),
+        body: JSON.stringify({ topic: quizSource.current, level, source: '' }),
       })
       const data = await res.json()
-      if (!data.q) {
-        setQuizResult({ correct: false, feedback: data.error ?? '出题失败了，再点一次' })
-        setQuizLoading(false)
+      if (lessonRef.current.cards[0] !== original) return
+      if (!data.q || data.answer == null) {
+        setQuizError(data.error ?? '出题失败了，再点一次')
         return
       }
       setQuiz(data)
       setQuizCount((n) => n + 1)
       setQuizLevel(level)
       // 题目念出来，省眼睛
-      if (ttsOnRef.current) say(data.q)
+      if (ttsOnRef.current && !play.current.playing) void say(data.q)
     } catch (e: any) {
-      setQuizResult({ correct: false, feedback: '连不上后端：' + (e?.message ?? e) })
+      if (lessonRef.current.cards[0] === original) setQuizError('连不上后端：' + (e?.message ?? e))
     } finally {
-      setQuizLoading(false)
+      if (lessonRef.current.cards[0] === original) setQuizLoading(false)
     }
   }
 
   async function submitQuiz() {
-    if (!quiz || !quizInput.trim()) return
+    if (!quiz || !quizInput.trim() || quizLoading || quizResult) return
+    const original = lessonRef.current.cards[0]
+    setQuizError('')
     setQuizLoading(true)
     try {
       const res = await fetch('/api/quiz/check', {
@@ -669,14 +811,19 @@ export default function App() {
         body: JSON.stringify({ question: quiz.q, standard: quiz.answer, user: quizInput }),
       })
       const data = await res.json()
-      setQuizResult({ correct: !!data.correct, feedback: data.feedback ?? '' })
-      if (ttsOnRef.current) say(data.feedback ?? '')
+      if (lessonRef.current.cards[0] !== original) return
+      if (!res.ok || typeof data.correct !== 'boolean') {
+        setQuizError(data.error || '没有收到批改结果，请重试。')
+        return
+      }
+      setQuizResult({ correct: data.correct, feedback: data.feedback ?? '' })
+      if (ttsOnRef.current && !play.current.playing) void say(data.feedback ?? '')
       // 自动记录学情
       void fetch('/api/progress', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          topic: quizTopic(),
+          topic: quizSource.current,
           question: quiz.q,
           user: quizInput,
           correct: !!data.correct,
@@ -686,15 +833,15 @@ export default function App() {
         .then(() => refreshStats())
         .catch(() => {})
     } catch (e: any) {
-      setQuizResult({ correct: false, feedback: '批改失败：' + (e?.message ?? e) })
+      if (lessonRef.current.cards[0] === original) setQuizError('批改失败：' + (e?.message ?? e))
     } finally {
-      setQuizLoading(false)
+      if (lessonRef.current.cards[0] === original) setQuizLoading(false)
     }
   }
 
   /* ---------- 导出长图 ---------- */
   async function exportLongImage() {
-    if (exporting) return
+    if (exporting || genning) return
     const cards = lessonRef.current.cards
     if (!cards.length) return
 
@@ -702,7 +849,7 @@ export default function App() {
     setPickerOpen(false)
     const saved = { ...play.current }
     play.current.playing = false
-    stopAll()
+    pauseAll()
 
     try {
       const shots: HTMLImageElement[] = []
@@ -714,6 +861,7 @@ export default function App() {
         const t = Math.max(0, Math.min(card.duration - 0.05, card.duration * 0.92))
         play.current.idx = i
         play.current.t = t
+        bump()
         stageRef.current?.render(card, t)
         await new Promise((r) => setTimeout(r, 160))
 
@@ -790,11 +938,12 @@ export default function App() {
       setTimeout(() => URL.revokeObjectURL(url), 4000)
     } catch (e: any) {
       console.warn('导出失败', e)
-      setGenErr('导出失败：' + (e?.message ?? e))
+      setNotice('导出失败：' + (e?.message ?? e))
     } finally {
       play.current.idx = saved.idx
       play.current.t = saved.t
       play.current.playing = saved.playing
+      if (saved.playing) resumeAll()
       stageRef.current?.render(
         lessonRef.current.cards[saved.idx],
         saved.t
@@ -839,11 +988,12 @@ export default function App() {
           : teacherDraft,
         lesson: eqDefault(lessonDraft, prompts?.lesson?.default) ? '' : lessonDraft,
       }
-      await fetch('/api/prompts', {
+      const response = await fetch('/api/prompts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       })
+      if (!response.ok) throw new Error('服务未保存，请重试')
       await loadPrompts()
       setPromptMsg('存好了，下次生成就按这个来')
     } catch (e: any) {
@@ -898,6 +1048,7 @@ export default function App() {
   }
 
   async function handleImage(file: File) {
+    if (imgBusy || genning) return
     if (!file.type.startsWith('image/')) {
       setGenErr('这个不是图片')
       return
@@ -940,15 +1091,16 @@ export default function App() {
     try {
       const r = await fetch(`/api/lessons/${fileId}`)
       const d = await r.json()
-      if (!d.lesson) return
+      if (!d.lesson?.cards?.length) throw new Error()
       switchLesson(normalizeLesson(d.lesson as Lesson))
     } catch (e) {
-      console.warn('打开课件失败', e)
+      setNotice('打开课件失败，请检查文件是否完整。')
     }
   }
 
   async function removeSaved(fileId: string, e: React.MouseEvent) {
     e.stopPropagation()
+    if (!window.confirm('删除这份已保存的课件？')) return
     try {
       await fetch(`/api/lessons/${fileId}`, { method: 'DELETE' })
       await refreshLessons()
@@ -981,9 +1133,10 @@ export default function App() {
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isTyping(e)) return
+      if (isTyping(e) || showCfg || showNew || showPrompts || exporting || e.ctrlKey || e.metaKey || e.altKey) return
 
       if (e.code === 'Space') {
+        if (e.repeat) return
         e.preventDefault()
         togglePlay()
         return
@@ -1026,7 +1179,7 @@ export default function App() {
 
     // 切走窗口时别让录音一直挂着
     const onBlur = () => {
-      if (mic === 'listening') void endTalk()
+      if (asrRef.current) void endTalk()
     }
 
     window.addEventListener('keydown', onKeyDown)
@@ -1051,7 +1204,7 @@ export default function App() {
           <div className="logo" />
           <div className="picker-wrap">
             <button
-              className="title-btn"
+              className="title-btn" disabled={exporting}
               onClick={(e) => {
                 e.stopPropagation()
                 setPickerOpen((v) => !v)
@@ -1067,7 +1220,9 @@ export default function App() {
             <div className="lesson-meta">
               {lesson.grade ? lesson.grade + ' · ' : ''}第 {play.current.idx + 1} /{' '}
               {lessonRef.current.cards.length} 段
-              <span className="demo-tag">示例</span>
+              {DEMO_LESSONS.includes(lesson) && <span className="demo-tag">示例</span>}
+              {lesson.local && <span className="demo-tag">本地验算</span>}
+              {partial && !genning && <span className="demo-tag">未完成</span>}
             </div>
 
             {pickerOpen && (
@@ -1111,13 +1266,13 @@ export default function App() {
                 ))}
 
                 <div className="picker-foot">
-                  想换成自己的内容？点右上角「＋新课件」输入题目，AI 会重新生成整份剧本。
+                  点「＋新课件」输入题目。保存过的讲解可直接回放。
                 </div>
 
                 <button
                   className="export-btn"
                   onClick={() => void exportLongImage()}
-                  disabled={exporting}
+                  disabled={exporting || genning}
                 >
                   <svg viewBox="0 0 24 24" width="14" height="14">
                     <path
@@ -1150,8 +1305,9 @@ export default function App() {
             ⚙ 设置
           </button>
           <button
-            className="chip"
+            className="chip" disabled={genning || exporting}
             onClick={() => {
+              setGenErr('')
               setImgPreview('')
               setShowNew(true)
             }}
@@ -1164,6 +1320,10 @@ export default function App() {
         </div>
       </header>
 
+      {notice && <div className="lesson-notice" role="status">
+        <span>{notice}</span>
+        <button onClick={() => setNotice('')} aria-label="关闭提示">×</button>
+      </div>}
       <main className="main">
         <div className="stage-col">
           <div className={drawMode ? 'stage-box drawing' : 'stage-box'} ref={stageBoxRef}>
@@ -1272,7 +1432,7 @@ export default function App() {
 
             {!started && (
               <div className="start-cover">
-                <button className="start-btn" onClick={startFromCover} aria-label="开始讲解">
+                <button className="start-btn" disabled={exporting} onClick={startFromCover} aria-label="开始讲解">
                   <svg viewBox="0 0 24 24" width="30" height="30">
                     <path d="M8 5.5l11 6.5-11 6.5z" fill="currentColor" />
                   </svg>
@@ -1285,6 +1445,13 @@ export default function App() {
             )}
           </div>
 
+          {genning && !showNew && (
+            <div className="live-bar" role="status">
+              <span>{waiting ? '下一段正在准备中…' : '正在备课 · 已就绪 ' + lesson.cards.length + ' 段'}</span>
+              <button onClick={cancelGeneration}>停止生成</button>
+            </div>
+          )}
+          {exporting && <div className="live-bar" role="status">{exportStep}</div>}
           <div className="subtitle">
             <span className="subtitle-dot" />
             {subtitle || cur.narration}
@@ -1297,7 +1464,8 @@ export default function App() {
               </svg>
             </button>
 
-            <button className="play-btn" onClick={togglePlay}>
+            <button className="play-btn" onClick={togglePlay}
+                    aria-label={play.current.playing ? '暂停' : '播放'}>
               {play.current.playing ? (
                 <svg viewBox="0 0 24 24" width="20" height="20">
                   <rect x="7" y="5" width="3.6" height="14" rx="1" fill="currentColor" />
@@ -1330,7 +1498,7 @@ export default function App() {
                 const onMove = (ev: PointerEvent) => move(ev.clientX)
                 el.addEventListener('pointermove', onMove)
                 el.addEventListener(
-                  'pointerup',
+                  'lostpointercapture',
                   () => el.removeEventListener('pointermove', onMove),
                   { once: true }
                 )
@@ -1367,25 +1535,23 @@ export default function App() {
           {hasInk && <div className="qa-hint">你画的内容会一起发给老师</div>}
 
           {tab === 'ask' ? (
-            <div className="qa-list">
+            <div className="qa-list" ref={qaBox} aria-live="polite">
               {qa.length === 0 && (
                 <div className="qa-empty">
-                  讲到哪儿卡住了，
-                  <br />
-                  按住下面的按钮直接问。
-                  <br />
-                  随时会打断讲解。
+                  哪一步没跟上？可以直接打字问，<br />
+                  也可以在板书上圈出想问的地方。
                 </div>
               )}
               {qa.map((item, i) => (
                 <div className="qa-item" key={i}>
                   <div className="qa-q">{item.q}</div>
-                  <div className="qa-a">{item.a}</div>
+                  <div className={item.failed ? "qa-a failed" : "qa-a"}>{item.a}</div>
                 </div>
               ))}
             </div>
           ) : (
             <div className="quiz-panel">
+              {quizError && <div className="modal-err" role="alert">{quizError}</div>}
               {!quiz ? (
                 <div className="quiz-start">
                   <div className="quiz-start-title">练两道？</div>
@@ -1435,9 +1601,10 @@ export default function App() {
                   <div className="quiz-q">{quiz.q}</div>
                   <textarea
                     className="quiz-input"
+                    disabled={quizLoading || !!quizResult}
                     value={quizInput}
                     onChange={(e) => setQuizInput(e.target.value)}
-                    placeholder="写答案，或者按住下面的话筒说"
+                    placeholder={micHint ? '写下你的答案' : '写答案，或者按住下面的话筒说'}
                     rows={3}
                   />
                   {quizResult && (
@@ -1446,8 +1613,15 @@ export default function App() {
                       {quizResult.feedback}
                     </div>
                   )}
-                  {quizResult && !quizResult.correct && quiz.solution && (
-                    <div className="quiz-sol">{quiz.solution}</div>
+                  {quizResult && !quizResult.correct && (
+                    <>
+                      {quiz.solution && <div className="quiz-sol">{quiz.solution}</div>}
+                      <button className="btn-ghost" onClick={() => {
+                        play.current.idx = quizCard.current
+                        play.current.t = 0
+                        startFromCover()
+                      }}>重听出题这段</button>
+                    </>
                   )}
                   <div className="quiz-actions">
                     {!quizResult ? (
@@ -1462,7 +1636,7 @@ export default function App() {
                       <>
                         <button
                           className="btn-ghost"
-                          onClick={() => newQuiz(Math.max(1, quiz.level - 1))}
+                          onClick={() => newQuiz(quiz.level)}
                         >
                           再来一道
                         </button>
@@ -1493,11 +1667,33 @@ export default function App() {
             </div>
           )}
 
-          <div className="ptt-zone">
+          {tab === 'ask' && (
+            <form className="ask-input" onSubmit={e => { e.preventDefault(); void askQuestion(question) }}>
+              <textarea
+                rows={2} aria-label="输入问题" placeholder="输入问题，回车发送"
+                value={question} onChange={e => setQuestion(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    void askQuestion(question)
+                  }
+                }}
+              />
+              <button type="submit" aria-label="发送问题" title="发送问题"
+                disabled={!question.trim() || asking || mic !== 'idle' || exporting}>
+                {asking ? '…' : <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
+                  <path d="M9 15V3m-5 5 5-5 5 5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
+                </svg>}
+              </button>
+            </form>
+          )}
+          {micHint ? <div className="mic-note">{micHint}</div> : <div className="ptt-zone">
+            {micError && <div role="alert" className="mic-note">{micError}</div>}
             {(mic === 'listening' || mic === 'thinking') && (
               <div className="heard">{heard || (tab === 'quiz' ? '在听你的答案…' : '在听…')}</div>
             )}
             <button
+              aria-label="语音输入" disabled={asking || exporting}
               className={`ptt ${mic === 'listening' ? 'rec' : ''} ${mic === 'thinking' ? 'wait' : ''}`}
               onPointerDown={(e) => {
                 e.preventDefault()
@@ -1513,9 +1709,8 @@ export default function App() {
                 e.preventDefault()
                 if (pttMode === 'hold') void endTalk()
               }}
-              onPointerLeave={() => {
-                if (pttMode === 'hold' && mic === 'listening') void endTalk()
-              }}
+              onPointerCancel={() => void endTalk()}
+              onPointerLeave={() => { if (pttMode === 'hold') void endTalk() }}
             >
               <svg viewBox="0 0 24 24" width="26" height="26">
                 <path
@@ -1556,7 +1751,7 @@ export default function App() {
             >
               {pttMode === 'hold' ? '长按模式' : '点按模式'}
             </button>
-          </div>
+          </div>}
         </aside>
       </main>
 
@@ -1565,7 +1760,7 @@ export default function App() {
           <div className="modal" onPointerDown={(e) => e.stopPropagation()}>
             <div className="modal-title">接入大模型</div>
             <div className="modal-sub">
-              填一次就行。会存进项目的 server/.env，保存后立刻生效，不用重启。
+              配置保存在本机 .env 文件，保存后立即生效。更换接口地址会清空旧密钥。
             </div>
 
             <div className="preset-row">
@@ -1574,6 +1769,7 @@ export default function App() {
                   key={p.name}
                   className={`preset ${baseUrlInput === p.url ? 'on' : ''}`}
                   onClick={() => {
+                    if (p.url !== baseUrlInput) setKeyInput('')
                     setBaseUrlInput(p.url)
                     setModelInput(p.model)
                     setCfgMsg(p.tip)
@@ -1609,7 +1805,7 @@ export default function App() {
               <input
                 type="password"
                 value={keyInput}
-                onChange={(e) => setKeyInput(e.target.value)}
+                onChange={(e) => { setClearKey(false); setKeyInput(e.target.value) }}
                 placeholder={
                   cfg?.key_hint ? `已配置（${cfg.key_hint}），要换就填新的` : '粘贴你的 key'
                 }
@@ -1618,8 +1814,17 @@ export default function App() {
             </label>
 
             {cfg?.key_hint && (
+              <label className="save-row">
+                <input type="checkbox" checked={clearKey} onChange={e => {
+                  setClearKey(e.target.checked)
+                  if (e.target.checked) setKeyInput('')
+                }}/>
+                保存时移除原密钥
+              </label>
+            )}
+            {cfg?.llm_ready && (
               <div className="field-hint">
-                当前状态：{cfg.llm_ready ? '可以正常调用' : '还没配好'}
+                配置已就绪，可点击「测试连接」验证
               </div>
             )}
 
@@ -1627,7 +1832,7 @@ export default function App() {
               <span>系统提示词</span>
               <button className="prompt-open" onClick={() => void openPrompts()}>
                 完整编辑
-                <span className="prompt-open-sub">讲课人设 · 剧本规则，都能看全文、整段改</span>
+                <span className="prompt-open-sub">答疑人设和完整板书规则可在这里修改</span>
               </button>
             </div>
             {cfgMsg && <div className="cfg-msg">{cfgMsg}</div>}
@@ -1740,7 +1945,7 @@ export default function App() {
       )}
 
       {showNew && (
-        <div className="modal-mask" onPointerDown={() => !genning && setShowNew(false)}>
+        <div className="modal-mask" onPointerDown={() => !genning && !imgBusy && setShowNew(false)}>
           <div
             className="modal"
             onPointerDown={(e) => e.stopPropagation()}
@@ -1765,8 +1970,14 @@ export default function App() {
           >
             <div className="modal-title">要讲什么？</div>
             <div className="modal-sub">
-              贴一道题，或者写一个知识点。AI 会现场做成板书，边画边讲。
+              {mode === 'live' ? '首段就绪就开讲，后续板书边讲边生成。' : '适合复杂图形与自定义提示词，整份课件生成后开始播放。'}
             </div>
+            {!genning && (
+              <div className="mode-select" role="group" aria-label="讲解模式">
+                <button aria-pressed={mode === 'live'} onClick={() => setMode('live')}>实时讲解</button>
+                <button aria-pressed={mode === 'full'} onClick={() => setMode('full')}>完整板书</button>
+              </div>
+            )}
             {genning ? (
               <div className="gen-panel">
                 <div className="gen-bar">
@@ -1787,7 +1998,7 @@ export default function App() {
                 </div>
                 <div className="gen-sub">
                   {genProg.chars === 0
-                    ? `已经等了 ${genElapsed.toFixed(0)} 秒。推理模型开头要想一会儿，正常 30~60 秒，别关窗口。`
+                    ? '已用 ' + genElapsed.toFixed(0) + ' 秒'
                     : `已写 ${genProg.cards} 段 · ${genProg.chars} 字 · 用了 ${genElapsed.toFixed(0)} 秒`}
                 </div>
 
@@ -1829,6 +2040,13 @@ export default function App() {
                     e.target.value = ''
                   }}
                 />
+                {mode === 'live' && !useSearch && (
+                  <div className="try-row">免密钥体验
+                    <button onClick={() => setDraft('2x+1=5')}>2x+1=5</button>
+                    <button onClick={() => setDraft('y=2x+1')}>y=2x+1</button>
+                    <button onClick={() => setDraft('3/5')}>3/5</button>
+                  </div>
+                )}
                 <div className="img-row">
                   <button
                     className="img-add"
@@ -1865,7 +2083,11 @@ export default function App() {
               </>
             )}
 
-            {genErr && <div className="modal-err">{genErr}</div>}
+            {genErr && <div className="modal-err" role="alert">{genErr}</div>}
+            {!genning && <label className="save-row">
+              <input type="checkbox" checked={useSearch} onChange={e => setUseSearch(e.target.checked)}/>
+              联网查资料（会发送题目前 50 字）
+            </label>}
             <label className="save-row">
               <input
                 type="checkbox"
@@ -1877,13 +2099,13 @@ export default function App() {
             </label>
 
             <div className="modal-actions">
-              <button className="btn-ghost" onClick={() => setShowNew(false)} disabled={genning}>
-                取消
+              <button className="btn-ghost" disabled={imgBusy} onClick={() => genning ? cancelGeneration() : setShowNew(false)}>
+                {genning ? '停止生成' : '取消'}
               </button>
               <button
                 className="btn-primary"
                 onClick={generate}
-                disabled={genning || !draft.trim()}
+                disabled={genning || imgBusy || !draft.trim()}
               >
                 {genning ? '生成中…' : '生成讲解'}
               </button>

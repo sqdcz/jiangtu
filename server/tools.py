@@ -1,10 +1,4 @@
-"""工具层：给 AI 装上"手脚"和"验算纸"。
-
-核心原则：AI 说出来的每个数学结论，都要能被这里独立验证一次。
-验不过的内容不许展示给学生 —— 这是"别教错人"的最后一道闸。
-
-设计上刻意保持纯本地、无网络、纯符号计算，速度快且结果确定。
-"""
+"""供讲透调用的符号验算与检索工具。"""
 
 from __future__ import annotations
 
@@ -14,38 +8,7 @@ from typing import Any
 import sympy as sp
 
 from . import web
-from sympy.parsing.sympy_parser import (
-    convert_xor,
-    implicit_multiplication_application,
-    parse_expr,
-    standard_transformations,
-)
-
-TRANSFORMS = standard_transformations + (
-    implicit_multiplication_application,
-    convert_xor,
-)
-
-SAFE_SYMBOLS = {
-    "x": sp.Symbol("x"),
-    "y": sp.Symbol("y"),
-    "z": sp.Symbol("z"),
-    "t": sp.Symbol("t"),
-    "n": sp.Symbol("n"),
-    "a": sp.Symbol("a"),
-    "b": sp.Symbol("b"),
-    "c": sp.Symbol("c"),
-    "k": sp.Symbol("k"),
-    "m": sp.Symbol("m"),
-}
-
-
-def parse(s: str):
-    """把学生/模型写的表达式转成 sympy 表达式。宽松模式，容忍 2x 这种写法。"""
-    s = s.strip()
-    s = s.replace("−", "-").replace("×", "*").replace("÷", "/").replace("（", "(").replace("）", ")")
-    s = s.replace("^", "**") if "^" in s and "**" not in s else s
-    return parse_expr(s, local_dict=SAFE_SYMBOLS, transformations=TRANSFORMS, evaluate=True)
+from .math_expr import SYMBOLS as SAFE_SYMBOLS, parse
 
 
 # ---------------------------------------------------------------- 验算
@@ -86,7 +49,7 @@ def solve_equation(eq: str, var: str = "x") -> dict[str, Any]:
             expr = parse(eq)
         v = SAFE_SYMBOLS[var]
         sols = sp.solve(expr, v)
-        return {"ok": True, "solutions": [sp.sstr(s) for s in sols], "raw": sols}
+        return {"ok": True, "solutions": [sp.sstr(s) for s in sols]}
     except Exception as e:
         return {"ok": False, "detail": f"求解失败：{e}"}
 

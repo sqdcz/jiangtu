@@ -1,26 +1,18 @@
 """配置：模型路径、LLM 密钥。全部可用环境变量或 .env 覆盖。"""
 
 import os
+from importlib.util import find_spec
 from pathlib import Path
+from urllib.parse import urlsplit
 
-try:
-    from dotenv import load_dotenv
+from dotenv import load_dotenv
 
-    load_dotenv(Path(__file__).parent / ".env")
-except Exception:
-    pass
+HOME = Path(os.environ.get("JIANGTU_HOME") or Path(__file__).parent)
+ENV_PATH = HOME / ".env"
+load_dotenv(ENV_PATH, interpolate=False)
 
-# ---- 流式 ASR 模型（sherpa-onnx transducer 格式）----
-DEFAULT_ASR_DIR = r"D:\admin\文档\.workbuddy\2026-10-30-18-44-53\MosMos-xasr-model\480ms"
-_home = os.environ.get("JIANGTU_HOME")
-_local = Path(_home) / "models" / "480ms" if _home else None
-
-if os.environ.get("JIANGTU_ASR_DIR"):
-    ASR_DIR = Path(os.environ["JIANGTU_ASR_DIR"])
-elif _local and _local.exists():
-    ASR_DIR = _local
-else:
-    ASR_DIR = Path(DEFAULT_ASR_DIR)
+ASR_AVAILABLE = find_spec("sherpa_onnx") is not None and find_spec("numpy") is not None
+ASR_DIR = Path(os.environ.get("JIANGTU_ASR_DIR") or HOME / "models" / "480ms")
 
 ASR_TOKENS = ASR_DIR / "tokens.txt"
 ASR_ENCODER = ASR_DIR / "encoder-480ms.onnx"
@@ -37,8 +29,15 @@ LLM_MODEL = os.environ.get("JIANGTU_MODEL", "deepseek-chat")
 
 
 def llm_ready() -> bool:
-    return bool(LLM_API_KEY)
+    return bool(LLM_MODEL and (LLM_API_KEY or urlsplit(LLM_BASE_URL).hostname in ("localhost", "127.0.0.1", "::1")))
+
+
+def headers() -> dict[str, str]:
+    result = {"Content-Type": "application/json"}
+    if LLM_API_KEY:
+        result["Authorization"] = f"Bearer {LLM_API_KEY}"
+    return result
 
 
 def asr_ready() -> bool:
-    return all(p.exists() for p in (ASR_TOKENS, ASR_ENCODER, ASR_DECODER, ASR_JOINER))
+    return ASR_AVAILABLE and all(p.is_file() for p in (ASR_TOKENS, ASR_ENCODER, ASR_DECODER, ASR_JOINER))

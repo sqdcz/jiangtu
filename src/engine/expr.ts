@@ -46,7 +46,9 @@ function tokenize(src: string): Tok[] {
     if (/[0-9.]/.test(c)) {
       let j = i
       while (j < src.length && /[0-9.]/.test(src[j])) j++
-      out.push({ k: 'num', v: parseFloat(src.slice(i, j)) })
+      const value = Number(src.slice(i, j))
+      if (!Number.isFinite(value)) throw new Error('数字格式错误')
+      out.push({ k: 'num', v: value })
       i = j
       continue
     }
@@ -55,6 +57,11 @@ function tokenize(src: string): Tok[] {
       while (j < src.length && /[a-zA-Z_0-9]/.test(src[j])) j++
       out.push({ k: 'id', v: src.slice(i, j).toLowerCase() })
       i = j
+      continue
+    }
+    if (src.startsWith('**', i)) {
+      out.push({ k: 'op', v: '^' })
+      i += 2
       continue
     }
     if ('+-*/^()'.includes(c)) {
@@ -71,13 +78,6 @@ function tokenize(src: string): Tok[] {
       '－': '-',
       '＋': '+',
       '−': '-',
-      '**': '^',
-    }
-    const two = src.slice(i, i + 2)
-    if (map[two]) {
-      out.push({ k: 'op', v: map[two] })
-      i += 2
-      continue
     }
     if (map[c]) {
       out.push({ k: 'op', v: map[c] })
@@ -90,7 +90,13 @@ function tokenize(src: string): Tok[] {
 }
 
 export function compile(expr: string): (x: number) => number {
-  const toks = tokenize(expr)
+  const toks: Tok[] = []
+  for (const token of tokenize(expr.replace(/π/g, 'pi'))) {
+    const prev = toks[toks.length - 1]
+    const endsValue = prev && (prev.k === 'num' || prev.v === ')' || prev.v === 'x' || prev.v === 'pi' || prev.v === 'e')
+    if (endsValue && (token.k === 'id' || token.v === '(')) toks.push({ k: 'op', v: '*' })
+    toks.push(token)
+  }
   let pos = 0
   let currentX = 0
 
@@ -114,29 +120,29 @@ export function compile(expr: string): (x: number) => number {
     return v
   }
 
-  // 项 := 幂 (('*'|'/') 幂)*
+  // 项 := 一元 (('*'|'/') 一元)*
   function parseTerm(): number {
-    let v = parsePow()
+    let v = parseUnary()
     while (peek()?.k === 'op' && (peek() as any).v.match(/^[*/]$/)) {
       const op = (eat() as any).v
-      const r = parsePow()
+      const r = parseUnary()
       v = op === '*' ? v * r : v / r
     }
     return v
   }
 
-  // 幂 := 一元 ('^' 幂)?  —— 右结合
+  // 幂 := 原子 ('^' 一元)?  —— 右结合
   function parsePow(): number {
-    const base = parseUnary()
+    const base = parseAtom()
     if (peek()?.k === 'op' && (peek() as any).v === '^') {
       eat('^')
-      const exp = parsePow()
+      const exp = parseUnary()
       return Math.pow(base, exp)
     }
     return base
   }
 
-  // 一元 := ('-'|'+') 一元 | 原子
+  // 一元 := ('-'|'+') 一元 | 幂
   function parseUnary(): number {
     const t = peek()
     if (t?.k === 'op' && (t.v === '-' || t.v === '+')) {
@@ -144,7 +150,7 @@ export function compile(expr: string): (x: number) => number {
       const v = parseUnary()
       return t.v === '-' ? -v : v
     }
-    return parseAtom()
+    return parsePow()
   }
 
   function parseAtom(): number {
@@ -185,7 +191,9 @@ export function compile(expr: string): (x: number) => number {
   return (x: number) => {
     currentX = x
     pos = 0
-    return parseExpr()
+    const value = parseExpr()
+    if (pos !== toks.length) throw new Error('表达式末尾有多余内容')
+    return value
   }
 }
 
@@ -204,8 +212,7 @@ export function evalFn(expr: string, x: number): number {
 export function validateExpr(expr: string): { ok: boolean; error?: string } {
   try {
     const f = compile(expr)
-    const v = f(1)
-    if (!Number.isFinite(v) && !Number.isNaN(v)) return { ok: true }
+    f(1) // 只检查语法，x=1 可以在定义域以外
     return { ok: true }
   } catch (e: any) {
     return { ok: false, error: e.message }

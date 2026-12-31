@@ -9,7 +9,6 @@ from __future__ import annotations
 import threading
 from typing import Optional
 
-import numpy as np
 
 from . import config
 
@@ -62,6 +61,8 @@ class AsrSession:
         """喂一段 16k 单声道 int16 PCM，返回有变化时的当前识别文本。"""
         if not pcm_int16:
             return None
+        import numpy as np
+
         samples = np.frombuffer(pcm_int16, dtype=np.int16).astype(np.float32) / 32768.0
         self.stream.accept_waveform(config.SAMPLE_RATE, samples)
         self._drain()
@@ -80,6 +81,8 @@ class AsrSession:
 
     def finish(self) -> str:
         """补一段静音把尾巴上的字逼出来，然后收尾。"""
+        import numpy as np
+
         pad = np.zeros(int(config.SAMPLE_RATE * 0.5), dtype=np.float32)
         self.stream.accept_waveform(config.SAMPLE_RATE, pad)
         self.stream.input_finished()

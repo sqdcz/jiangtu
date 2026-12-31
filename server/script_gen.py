@@ -243,7 +243,7 @@ _CARD_RE = __import__("re").compile(r'"id"\s*:\s*"c[^"]{0,24}"')
 _TITLE_RE = __import__("re").compile(r'"title"\s*:\s*"([^"]{1,24})"')
 
 
-async def generate_lesson_stream(user_input: str, subject: str = "math"):
+async def generate_lesson_stream(user_input: str, subject: str = "math", search: bool = False):
     """流式生成剧本。每写一段就把进度吐出去，前端能立刻看到在动。
 
     产出的事件：
@@ -257,44 +257,12 @@ async def generate_lesson_stream(user_input: str, subject: str = "math"):
         yield {"type": "error", "message": "没有配置模型密钥。点右上角⚙设置填一下。"}
         return
 
-    # 先上网查一遍。查到的东西不一定对，交给模型自己判断要不要用
-    import asyncio as _aio
-    import time as _time
+    from .live import references
 
-    yield {"type": "progress", "chars": 0, "cards": 0, "hint": "正在查资料"}
-    t_search = _time.time()
-    ref_block = ""
-    n_refs = 0
-    try:
-        from . import web as _web
-
-        query = " ".join(user_input.split())[:50]
-        found = await _aio.to_thread(_web.web_search, query, 3)
-        if found.get("ok") and found.get("results"):
-            lines = []
-            for r in found["results"][:3]:
-                title = (r.get("title") or "").strip()
-                snip = (r.get("snippet") or "").strip()
-                if title:
-                    lines.append(f"- {title}。{snip}")
-            if lines:
-                n_refs = len(lines)
-                ref_block = (
-                    "\n\n我顺手在网上查了一下，下面这些是搜到的，可能是废话也可能不准，"
-                    "你自己判断有没有用。有用的可以吸收进讲解，没用就当没看见：\n"
-                    + "\n".join(lines)
-                )
-    except Exception:
-        ref_block = ""
-
-    # 查得太快用户看不见，补到 0.9 秒，让人知道它确实去查了
-    spent = _time.time() - t_search
-    if spent < 0.9:
-        await _aio.sleep(0.9 - spent)
-
-    next_hint = (
-        f"查到 {n_refs} 条资料，正在想怎么讲" if n_refs else "没查到有用的，正在想怎么讲"
-    )
+    if search:
+        yield {"type": "progress", "chars": 0, "cards": 0, "hint": "正在查资料"}
+    ref_block = await references(user_input) if search else ""
+    next_hint = "正在编排完整板书"
 
     messages = [
         {"role": "system", "content": get_lesson_prompt()},
@@ -399,4 +367,3 @@ async def generate_lesson_stream(user_input: str, subject: str = "math"):
     if truncated >= 2:
         hint = "。当前模型每次都被截断，建议换成非推理模型试试"
     yield {"type": "error", "message": f"生成失败：{last_err}{hint}"}
-

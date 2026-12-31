@@ -1,155 +1,131 @@
-/**
- * 语音合成
- * 优先走后端 edge-tts（晓晓，自然好听），失败自动退回浏览器自带语音。
- * 合成的音频按文本缓存，回退进度条重播时不用重新请求。
- */
-
-let cached: SpeechSynthesisVoice[] = []
-const blobCache = new Map<string, string>()
+/** 旁白与答疑共用一个播放通道，旧请求完成时不能抢回播放权。 */
+const cache = new Map<string, string>()
+const pending = new Map<string, Promise<string | null>>()
 let audio: HTMLAudioElement | null = null
-let remoteOK = true
+let generation = 0
+let paused = false
+let deferred: (() => void) | null = null
+let retryAfter = 0
 
-/* ---------------- 本地（兜底） ---------------- */
-
-export function ttsAvailable(): boolean {
+export function ttsAvailable() {
   return typeof window !== 'undefined' && 'speechSynthesis' in window
 }
 
-export function loadVoices(): Promise<SpeechSynthesisVoice[]> {
-  return new Promise((resolve) => {
-    if (!ttsAvailable()) return resolve([])
-    const get = () => {
-      const vs = speechSynthesis.getVoices()
-      if (vs.length) {
-        cached = vs
-        resolve(vs)
-      }
-    }
-    get()
-    if (!cached.length) {
-      speechSynthesis.onvoiceschanged = () => get()
-      setTimeout(() => resolve(cached), 800)
-    }
-  })
+export async function loadVoices() {
+  return ttsAvailable() ? speechSynthesis.getVoices() : []
 }
 
-const PREFERRED = ['Xiaoxiao', 'Xiaoyi', 'Yunxi', 'Huihui', 'Yaoyao', 'Kangkang']
-
-export function pickChineseVoice(): SpeechSynthesisVoice | null {
-  if (!cached.length) cached = ttsAvailable() ? speechSynthesis.getVoices() : []
-  const zh = cached.filter((v) => v.lang.toLowerCase().startsWith('zh'))
-  if (!zh.length) return null
-  for (const key of PREFERRED) {
-    const hit = zh.find((v) => v.name.includes(key))
-    if (hit) return hit
+function speakLocal(text: string, opts: SpeakOptions, token: number) {
+  if (token !== generation) return
+  if (paused) {
+    deferred = () => speakLocal(text, opts, token)
+    return
   }
-  return zh[0]
-}
-
-function speakLocal(text: string, opts: SpeakOptions) {
-  if (!ttsAvailable() || !text.trim()) return
-  speechSynthesis.cancel()
+  if (!ttsAvailable()) { opts.onEnd?.(); return }
   const u = new SpeechSynthesisUtterance(text)
-  const v = pickChineseVoice()
-  if (v) u.voice = v
-  u.lang = v?.lang ?? 'zh-CN'
+  const voices = speechSynthesis.getVoices().filter(v => v.lang.toLowerCase().startsWith('zh'))
+  const voice = voices.find(v => /Xiaoxiao|Huihui|Xiaoyi/.test(v.name)) ?? voices[0]
+  if (voice) u.voice = voice
+  u.lang = voice?.lang ?? 'zh-CN'
   u.rate = opts.rate ?? 1.06
-  u.pitch = opts.pitch ?? 1.0
-  u.onend = () => opts.onEnd?.()
+  u.pitch = opts.pitch ?? 1
+  u.onend = u.onerror = () => { if (token === generation) opts.onEnd?.() }
+  speechSynthesis.resume()
   speechSynthesis.speak(u)
 }
 
-/* ---------------- 远端（首选） ---------------- */
-
-async function fetchAudio(text: string): Promise<string | null> {
-  const hit = blobCache.get(text)
-  if (hit) return hit
+async function requestAudio(text: string): Promise<string | null> {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), 5500)
   try {
-    const r = await fetch('/api/tts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text }),
+    const response = await fetch('/api/tts', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }), signal: ctrl.signal,
     })
-    if (!r.ok) {
-      remoteOK = false
-      return null
-    }
-    const blob = await r.blob()
-    if (blob.size < 200) {
-      remoteOK = false
-      return null
-    }
+    if (!response.ok) throw new Error()
+    const blob = await response.blob()
+    if (blob.size < 200 || !blob.type.startsWith('audio/')) throw new Error()
     const url = URL.createObjectURL(blob)
-    blobCache.set(text, url)
+    cache.set(text, url)
+    if (cache.size > 24) {
+      const oldest = cache.keys().next().value!
+      URL.revokeObjectURL(cache.get(oldest)!)
+      cache.delete(oldest)
+    }
     return url
   } catch {
-    remoteOK = false
+    retryAfter = Date.now() + 60000
     return null
+  } finally {
+    clearTimeout(timer)
+    pending.delete(text)
   }
 }
 
-/* ---------------- 对外 ---------------- */
+function fetchAudio(text: string) {
+  if (cache.has(text)) return Promise.resolve(cache.get(text)!)
+  if (pending.has(text)) return pending.get(text)!
+  if (Date.now() < retryAfter) return Promise.resolve(null)
+  const task = requestAudio(text)
+  pending.set(text, task)
+  return task
+}
 
 export interface SpeakOptions {
   rate?: number
   pitch?: number
   onEnd?: () => void
+  local?: boolean
 }
 
-/** 说一句话。自动选最合适的方式。 */
 export async function say(text: string, opts: SpeakOptions = {}) {
   stopAll()
-  if (!text.trim()) return
-
-  if (remoteOK) {
-    const url = await fetchAudio(text)
-    if (url) {
-      try {
-        const a = new Audio(url)
-        audio = a
-        a.onended = () => opts.onEnd?.()
-        await a.play()
-        return
-      } catch {
-        /* 自动播放被拦或解码失败，走本地 */
-      }
-    }
+  const token = generation
+  if (!text.trim()) { opts.onEnd?.(); return }
+  const url = opts.local ? null : await fetchAudio(text)
+  if (token !== generation) return
+  if (!url) return speakLocal(text, opts, token)
+  const a = new Audio(url)
+  audio = a
+  const fallback = () => {
+    if (token !== generation || audio !== a) return
+    audio = null
+    speakLocal(text, opts, token)
   }
-  speakLocal(text, opts)
+  a.onended = () => {
+    if (token !== generation || audio !== a) return
+    audio = null
+    opts.onEnd?.()
+  }
+  a.onerror = fallback
+  if (!paused) void a.play().catch(() => { if (!paused) fallback() })
 }
 
-/** 预取音频，减少下一句开讲前的等待 */
 export function prefetch(text: string) {
-  if (remoteOK && text.trim()) void fetchAudio(text)
+  if (text.trim()) void fetchAudio(text)
 }
 
 export function stopAll() {
-  if (audio) {
-    try {
-      audio.pause()
-      audio.currentTime = 0
-    } catch {
-      /* ignore */
-    }
-    audio = null
-  }
+  generation++
+  paused = false
+  deferred = null
+  audio?.pause()
+  audio = null
   if (ttsAvailable()) speechSynthesis.cancel()
 }
 
 export function pauseAll() {
-  if (audio) {
-    try {
-      audio.pause()
-    } catch {
-      /* ignore */
-    }
-  }
+  paused = true
+  audio?.pause()
   if (ttsAvailable()) speechSynthesis.pause()
 }
 
 export function resumeAll() {
-  if (audio) {
-    void audio.play().catch(() => {})
-  }
+  paused = false
+  const current = audio
+  if (current) void current.play().catch(() => { if (!paused && audio === current) current.onerror?.(new Event('error')) })
   if (ttsAvailable()) speechSynthesis.resume()
+  const next = deferred
+  deferred = null
+  next?.()
 }

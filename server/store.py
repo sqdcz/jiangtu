@@ -26,6 +26,15 @@ PROGRESS_FILE = DATA_DIR / "progress.json"
 LESSON_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _write_json(path: Path, data: dict) -> None:
+    temp = path.with_suffix("." + uuid.uuid4().hex + ".tmp")
+    try:
+        temp.write_text(json.dumps(data, ensure_ascii=False, indent=1, allow_nan=False), encoding="utf-8")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def _safe_name(s: str) -> str:
     s = re.sub(r"[^0-9a-zA-Z_-]", "", s)[:64]
     return s or uuid.uuid4().hex[:12]
@@ -51,9 +60,9 @@ def list_lessons() -> list[dict[str, Any]]:
     for f in sorted(LESSON_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
         try:
             lesson = json.loads(f.read_text(encoding="utf-8"))
+            out.append(_summary(lesson, f.stem))
         except Exception:
             continue
-        out.append(_summary(lesson, f.stem))
     return out
 
 
@@ -77,8 +86,9 @@ def save_lesson(lesson: dict[str, Any], source: str = "") -> dict[str, Any]:
     file_id = _safe_name(str(lesson.get("id") or "")) or uuid.uuid4().hex[:12]
     # 同一个 id 覆盖，避免重复堆积
     f = LESSON_DIR / f"{file_id}.json"
-    f.write_text(json.dumps(lesson, ensure_ascii=False, indent=1), encoding="utf-8")
-    return _summary(lesson, file_id)
+    summary = _summary(lesson, file_id)
+    _write_json(f, lesson)
+    return summary
 
 
 def delete_lesson(file_id: str) -> bool:
@@ -98,7 +108,7 @@ def rename_lesson(file_id: str, title: str) -> bool:
     except Exception:
         return False
     lesson["title"] = title.strip()[:60] or lesson.get("title")
-    f.write_text(json.dumps(lesson, ensure_ascii=False, indent=1), encoding="utf-8")
+    _write_json(f, lesson)
     return True
 
 
@@ -144,9 +154,7 @@ def _load_progress() -> dict:
 
 def _save_progress(data: dict) -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    PROGRESS_FILE.write_text(
-        json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8"
-    )
+    _write_json(PROGRESS_FILE, data)
 
 
 def add_attempt(rec: dict) -> None:

@@ -205,12 +205,18 @@ export function itemBBox(it: SceneItem, items: SceneItem[]): BBox {
 }
 
 /** 采样函数，返回逻辑坐标点列（过滤掉非有限值，自动断开） */
+// A curve has identical geometry across animation frames. Keep only the last few views.
+const samples = new Map<string, Array<Array<{ x: number; y: number }>>>()
+
 export function sampleFn(
   expr: string,
   m: Mapper,
   domain: [number, number],
   steps = 480
 ): Array<Array<{ x: number; y: number }>> {
+  const key = JSON.stringify([expr, domain, steps, m.box, m.sx, m.sy, m.toL(0, 0)])
+  const cached = samples.get(key)
+  if (cached) return cached
   const segs: Array<Array<{ x: number; y: number }>> = []
   let cur: Array<{ x: number; y: number }> = []
   const lastY = m.toData(0, m.box.y + m.box.h).y
@@ -239,6 +245,8 @@ export function sampleFn(
     cur.push(m.toL(dx, dy))
   }
   if (cur.length > 1) segs.push(cur)
+  if (samples.size >= 32) samples.delete(samples.keys().next().value!)
+  samples.set(key, segs)
   return segs
 }
 

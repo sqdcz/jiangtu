@@ -20,10 +20,10 @@ from pathlib import Path
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import asr as asr_mod
-from . import config, llm, store, tools
+from . import config, llm, store
 
 _asr_state = {"loaded": False, "error": None, "loading": False}
 
@@ -42,14 +42,15 @@ def _preload_asr():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 后台预热模型，不阻塞服务启动
-    threading.Thread(target=_preload_asr, daemon=True).start()
+    if config.asr_ready():
+        threading.Thread(target=_preload_asr, daemon=True).start()
     yield
 
 
 app = FastAPI(title="讲透", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -60,6 +61,7 @@ async def health():
     return {
         "ok": True,
         "asr": {
+            "available": config.ASR_AVAILABLE,
             "ready": config.asr_ready(),
             "loaded": _asr_state["loaded"],
             "loading": _asr_state["loading"],
@@ -77,11 +79,14 @@ async def ws_asr(ws: WebSocket):
     await ws.accept()
 
     if not config.asr_ready():
-        await ws.send_json({"type": "error", "error": f"ASR 模型文件不全：{config.ASR_DIR}"})
+        hint = "请先放置语音模型，或直接打字提问" if config.ASR_AVAILABLE else "轻量版支持打字提问，语音输入请使用完整版"
+        await ws.send_json({"type": "error", "error": hint})
         await ws.close()
         return
 
     if not _asr_state["loaded"]:
+        if not _asr_state["loading"] and not _asr_state["error"]:
+            threading.Thread(target=_preload_asr, daemon=True).start()
         await ws.send_json({"type": "status", "text": "模型加载中"})
         for _ in range(120):  # 最多等 60 秒
             if _asr_state["loaded"] or _asr_state["error"]:
@@ -134,7 +139,13 @@ async def ws_asr(ws: WebSocket):
 
 # ------------------------------------------------------------ 答疑
 
+class Turn(BaseModel):
+    q: str
+    a: str
+
+
 class AskBody(BaseModel):
+    history: tuple[Turn, ...] = ()
     question: str
     cardText: str = ""
     cardId: str = ""
@@ -151,7 +162,7 @@ async def api_ask(body: AskBody):
     if not config.llm_ready():
         return JSONResponse(
             {
-                "answer": "我这边还没配好大模型的钥匙。在 server/.env 里填上 JIANGTU_API_KEY 就能开口了。",
+                "answer": "请在右上角「设置」接入模型，再来提问。",
                 "error": "no_api_key",
             }
         )
@@ -161,6 +172,8 @@ async def api_ask(body: AskBody):
             card_text=body.cardText,
             subject=body.subject,
             image=body.image,
+            history=[{"role": role, "content": text[:600]} for turn in body.history[-3:]
+                     for role, text in (("user", turn.q), ("assistant", turn.a))],
         )
         return {"answer": text}
     except Exception as e:  # noqa: BLE001
@@ -171,7 +184,7 @@ async def api_ask(body: AskBody):
 
 class QuizBody(BaseModel):
     topic: str
-    level: int = 1
+    level: int = Field(default=1, ge=1, le=4)
     source: str = ""
 
 
@@ -188,6 +201,8 @@ async def api_quiz(body: QuizBody):
 # ------------------------------------------------------------ 生成课件
 
 class LessonBody(BaseModel):
+    mode: str = Field(default="live", pattern="^(live|full)$")
+    search: bool = False
     input: str
     subject: str = "math"
 
@@ -226,16 +241,16 @@ async def api_quiz_check(body: CheckBody):
         # 没有模型时至少能做符号判等，别让练习功能整个哑掉
         from .llm import _try_symbolic
 
-        r = _try_symbolic(body.user, body.standard)
+        r = await asyncio.to_thread(_try_symbolic, body.user, body.standard)
         if r is True:
             return {"correct": True, "feedback": "对。"}
         if r is False:
             return {"correct": False, "feedback": "和标准答案不一样。"}
-        return {"correct": False, "feedback": "没配置模型密钥，判不了复杂答案。"}
+        return {"error": "请在设置中接入模型，再批改复杂答案。"}
     try:
         return await llm.check_answer(body.question, body.standard, body.user)
     except Exception as e:  # noqa: BLE001
-        return JSONResponse({"correct": False, "feedback": f"批改出错：{e}"}, status_code=200)
+        return {"error": f"暂时无法批改：{e}"}
 
 
 # ------------------------------------------------------------ 语音合成
@@ -290,7 +305,10 @@ async def api_lesson_stream(body: LessonBody):
 
     async def gen():
         try:
-            async for evt in script_gen.generate_lesson_stream(body.input, body.subject):
+            from .live import stream_lesson
+
+            stream = script_gen.generate_lesson_stream if body.mode == "full" else stream_lesson
+            async for evt in stream(body.input.strip(), body.subject, body.search):
                 yield json.dumps(evt, ensure_ascii=False) + "\n"
         except Exception as e:  # noqa: BLE001
             yield json.dumps({"type": "error", "message": str(e)}, ensure_ascii=False) + "\n"
@@ -311,16 +329,21 @@ class VerifyBody(BaseModel):
 
 @app.post("/api/verify")
 async def api_verify(body: VerifyBody):
-    return tools.verify_identity(body.lhs, body.rhs)
+    def verify():
+        from .tools import verify_identity
+        return verify_identity(body.lhs, body.rhs)
+
+    return await asyncio.to_thread(verify)
 
 
 # ------------------------------------------------------------ 配置（密钥）
 
-ENV_PATH = Path(__file__).parent / ".env"
+ENV_PATH = config.ENV_PATH
 _ENV_KEYS = {"api_key": "JIANGTU_API_KEY", "base_url": "JIANGTU_BASE_URL", "model": "JIANGTU_MODEL"}
 
 
 class ConfigBody(BaseModel):
+    clear_key: bool = False
     api_key: str | None = None
     base_url: str | None = None
     model: str | None = None
@@ -335,26 +358,13 @@ def _mask(key: str) -> str:
 
 
 def _save_env(updates: dict[str, str]) -> None:
-    lines = ENV_PATH.read_text(encoding="utf-8").splitlines() if ENV_PATH.exists() else []
-    touched: set[str] = set()
-    out: list[str] = []
-    for ln in lines:
-        hit = False
-        for field, env_key in _ENV_KEYS.items():
-            if ln.strip().startswith(env_key + "="):
-                val = updates.get(field)
-                out.append(f"{env_key}={val}" if val else ln)
-                if val:
-                    touched.add(field)
-                hit = True
-                break
-        if not hit:
-            out.append(ln)
-    for field, env_key in _ENV_KEYS.items():
-        val = updates.get(field)
-        if val and field not in touched:
-            out.append(f"{env_key}={val}")
-    ENV_PATH.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+    from dotenv import set_key
+
+    ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
+    for field, value in updates.items():
+        ok, _, _ = set_key(str(ENV_PATH), _ENV_KEYS[field], value, quote_mode="always")
+        if not ok:
+            raise OSError("写入配置失败")
 
 
 @app.get("/api/config")
@@ -378,6 +388,21 @@ async def set_config(body: ConfigBody):
         updates["base_url"] = body.base_url.strip().rstrip("/")
     if body.model is not None and body.model.strip():
         updates["model"] = body.model.strip()
+
+    if any("\n" in value or "\r" in value for value in updates.values()):
+        return JSONResponse({"ok": False, "error": "请去掉配置里的换行符"}, status_code=400)
+    if "base_url" in updates:
+        from urllib.parse import urlsplit
+        try:
+            url = urlsplit(updates["base_url"])
+            if not url.hostname or url.scheme not in ("http", "https") or url.query or url.fragment:
+                raise ValueError()
+            _ = url.port
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "请填写完整的模型接口地址"}, status_code=400)
+    if body.clear_key or ("api_key" not in updates and "base_url" in updates
+                          and updates["base_url"] != config.LLM_BASE_URL.rstrip("/")):
+        updates["api_key"] = ""
 
     if not updates:
         return JSONResponse({"ok": False, "error": "没有要保存的内容"}, status_code=400)

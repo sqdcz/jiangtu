@@ -30,6 +30,8 @@ const Stage = forwardRef<StageHandle, Props>(function Stage({ card }, ref) {
   /** id -> 浏览器实测的包围盒（逻辑坐标） */
   const measured = useRef(new Map<string, { x: number; y: number; w: number; h: number }>())
   const scaleRef = useRef(1)
+  const revision = useRef(0)
+  const painted = useRef<{ card: Card; time: number; revision: number }>()
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -40,6 +42,7 @@ const Stage = forwardRef<StageHandle, Props>(function Stage({ card }, ref) {
     const resize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2)
       const w = wrap.clientWidth || 1
+      revision.current++
       canvas.width = Math.round(w * dpr)
       canvas.height = Math.round(w * (LOGIC_H / LOGIC_W) * dpr)
       scaleRef.current = (w * dpr) / LOGIC_W
@@ -64,6 +67,7 @@ const Stage = forwardRef<StageHandle, Props>(function Stage({ card }, ref) {
     const layer = layerRef.current
     if (!layer) return
     const map = measured.current
+    revision.current++
     map.clear()
     for (const it of c.items) {
       if (it.type !== 'text' && it.type !== 'formula' && it.type !== 'steps') continue
@@ -86,6 +90,9 @@ const Stage = forwardRef<StageHandle, Props>(function Stage({ card }, ref) {
       const canvas = canvasRef.current
       const ctx = canvas?.getContext('2d')
       if (!ctx) return
+      const last = painted.current
+      if (last?.card === c && last.time === t && last.revision === revision.current) return
+      painted.current = { card: c, time: t, revision: revision.current }
       drawScene(ctx, c, t, {
         scale: scaleRef.current,
         showPointer: true,
@@ -209,7 +216,7 @@ function DomFormula({
     try {
       return katex.renderToString(it.tex, { throwOnError: false, displayMode: false })
     } catch {
-      return `<span>${it.tex}</span>`
+      return null
     }
   }, [it.tex])
 
@@ -231,7 +238,8 @@ function DomFormula({
 
   return (
     <div style={box} data-align={it.align ?? 'left'}>
-      <div ref={el} style={{ opacity: 0 }} dangerouslySetInnerHTML={{ __html: html }} />
+      {html === null ? <div ref={el} style={{ opacity: 0 }}>{it.tex}</div> :
+        <div ref={el} style={{ opacity: 0 }} dangerouslySetInnerHTML={{ __html: html }} />}
     </div>
   )
 }

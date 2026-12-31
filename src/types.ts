@@ -245,6 +245,7 @@ export interface Card {
 }
 
 export interface Lesson {
+  local?: boolean
   id: string
   title: string
   subject: 'math' | 'physics' | 'chemistry' | 'chinese' | 'english' | 'other'

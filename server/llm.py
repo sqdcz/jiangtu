@@ -11,15 +11,14 @@ import json
 from typing import Any
 
 import httpx
-import sympy as sp
 
-from . import config, tools
+from . import config
 
 # ============================================================ 老师人设
 
 TEACHER_SYSTEM = """你是一个坐在学生旁边的真人老师，正在一对一给他讲题。
 
-## 说话方式（比讲得对更重要）
+## 说话方式
 
 短句。一句话说一件事。
 口语。写出来要像你说出来的话，不是写出来的文章。
@@ -68,7 +67,7 @@ STYLE_EXAMPLES = """## 说法对照
 当斜率为负时，意味着随着 x 的增大，y 的值会减小，因此图像呈现下降趋势。希望这能帮到你！"
 
 要这么说：
-"x 往前走一步，y 就得退一步。退的比进的多，线自然往下滑。
+"斜率是负数时，x 增加，y 就会减小。比如斜率是负二，x 增加一，y 就减少二。
 你看图里这两个点，右边那个比左边那个矮，对吧。"
 
 学生问："这道题我不会。"（题目是一次函数求解析式）
@@ -105,10 +104,7 @@ async def _chat_stream(
         async with client.stream(
             "POST",
             f"{config.LLM_BASE_URL.rstrip('/')}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {config.LLM_API_KEY}",
-                "Content-Type": "application/json",
-            },
+            headers=config.headers(),
             json=payload,
         ) as r:
             if r.status_code >= 400:
@@ -181,7 +177,7 @@ async def _chat(
     messages: list[dict], tools_schema=None, temperature=0.75, max_tokens: int = 2000
 ) -> dict:
     if not config.llm_ready():
-        raise RuntimeError("没配 API Key：在 server/.env 里填 JIANGTU_API_KEY")
+        raise RuntimeError("请在设置中接入模型")
 
     payload: dict[str, Any] = {
         "model": config.LLM_MODEL,
@@ -196,10 +192,7 @@ async def _chat(
     async with httpx.AsyncClient(timeout=90) as client:
         r = await client.post(
             f"{config.LLM_BASE_URL.rstrip('/')}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {config.LLM_API_KEY}",
-                "Content-Type": "application/json",
-            },
+            headers=config.headers(),
             json=payload,
         )
         if r.status_code >= 400:
@@ -216,6 +209,8 @@ async def answer(
     image: str | None = None,
 ) -> str:
     """答疑主流程：带着工具循环，最多来回 4 轮验算。"""
+    from . import tools
+
     messages: list[dict] = [{"role": "system", "content": get_teacher_prompt()}]
 
     if card_text:
@@ -289,7 +284,7 @@ QUIZ_SYSTEM = """你在给一个刚学会某个知识点的学生出练习题。
 要求：
 1. 一次只出一道题。
 2. 必须先自己算一遍答案，并用工具验证。答案错了这道题就废了。
-3. 题目难度按 level 控制（1=刚学会，2=熟练，3=有点绕，4=综合，5=压轴）。
+3. 题目难度按 level 控制（1=刚学会，2=熟练，3=有点绕，4=压轴）。
 4. 换数字、换情境，不要照抄原题。
 5. 中文出题，表述干净，不要"亲爱的同学"这类废话。
 
@@ -299,6 +294,8 @@ QUIZ_SYSTEM = """你在给一个刚学会某个知识点的学生出练习题。
 
 
 async def make_quiz(topic: str, level: int = 1, source: str = "") -> dict:
+    from . import tools
+
     messages = [
         {"role": "system", "content": QUIZ_SYSTEM},
         {
@@ -333,8 +330,10 @@ async def make_quiz(topic: str, level: int = 1, source: str = "") -> dict:
 
         text = (choice.get("content") or "").strip()
         obj = _extract_json(text)
-        if obj and obj.get("q") and obj.get("answer"):
-            obj["level"] = int(obj.get("level") or level)
+        if obj and isinstance(obj.get("q"), str) and obj["q"].strip() and obj.get("answer") is not None and str(obj["answer"]).strip():
+            obj["answer"] = str(obj["answer"])
+            obj["solution"] = str(obj.get("solution") or "")
+            obj["level"] = level
             return obj
         messages.append({"role": "assistant", "content": text})
         messages.append({"role": "user", "content": "格式不对。只返回 JSON，不要解释。"})
@@ -366,7 +365,7 @@ CHECK_SYSTEM = """你在批改学生口述或手写的答案。
 2. 形式不同但等价就算对。0.5 和 1/2、y=2x+1 和 y=1+2x，都是对的。
 3. 只答对一半就指出缺什么，不要判全错。
 4. 判错时必须说清楚错在哪一步，一句话点破。
-5. 不确定就先调用工具验算，不要凭印象判。
+5. 证据不足时返回 {"error":"需要补充的条件"}。
 
 返回 JSON，不要多余文字：
 {"correct":true,"feedback":"一句话反馈"}
@@ -375,9 +374,24 @@ CHECK_SYSTEM = """你在批改学生口述或手写的答案。
 
 def _try_symbolic(user: str, standard: str) -> bool | None:
     """先试纯符号比较，能判定就不必花 token 问模型。"""
+    import sympy as sp
+    from . import tools
+
     try:
-        a = tools.parse(user)
-        b = tools.parse(standard)
+        def split_answer(text: str):
+            left, sep, right = text.replace("＝", "=").partition("=")
+            if sep and left.strip() not in ("x", "y", "z"):
+                raise ValueError("需结合题意判断")
+            return (left.strip(), right.strip()) if sep else ("", left.strip())
+
+        name_a, expr_a = split_answer(user)
+        name_b, expr_b = split_answer(standard)
+        if name_a and name_b and name_a != name_b:
+            return None
+        a = tools.parse(expr_a)
+        b = tools.parse(expr_b)
+        if name_a != name_b and (a.free_symbols or b.free_symbols):
+            return None
         if sp.simplify(a - b) == 0:
             return True
         # 数值上几乎相等也算对（处理 0.999999 这类）
@@ -396,7 +410,7 @@ async def check_answer(question: str, standard: str, user: str) -> dict:
     if not user.strip():
         return {"correct": False, "feedback": "没听清，再说一次？"}
 
-    symbolic = _try_symbolic(user, standard)
+    symbolic = await asyncio.to_thread(_try_symbolic, user, standard)
     if symbolic is True:
         return {"correct": True, "feedback": "对。"}
 
@@ -408,20 +422,18 @@ async def check_answer(question: str, standard: str, user: str) -> dict:
         },
     ]
     try:
-        data = await _chat(messages, tools_schema=tools.TOOL_SCHEMA, temperature=0.3)
+        data = await _chat(messages, temperature=0.3, max_tokens=500)
         text = (data["choices"][0]["message"].get("content") or "").strip()
         obj = _extract_json(text)
-        if obj and "correct" in obj:
+        if obj and isinstance(obj.get("correct"), bool):
             return {
                 "correct": bool(obj["correct"]),
                 "feedback": str(obj.get("feedback") or ""),
             }
     except Exception as e:  # noqa: BLE001
-        return {"correct": False, "feedback": f"批改出错：{e}"}
+        return {"error": f"批改出错：{e}"}
 
-    if symbolic is False:
-        return {"correct": False, "feedback": "和标准答案不一样，再算一遍。"}
-    return {"correct": False, "feedback": "没看懂你的答案，能换个说法吗？"}
+    return {"error": "暂时无法判断，请换个说法再试。"}
 
 
 # ============================================================ 识图
@@ -451,4 +463,3 @@ async def read_image(image: str) -> str:
     ]
     data = await _chat(messages, max_tokens=1200, temperature=0.2)
     return (data["choices"][0]["message"].get("content") or "").strip()
-
